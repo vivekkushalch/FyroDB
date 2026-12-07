@@ -1,7 +1,8 @@
 name: ANN Recall Check
 
-# Manual only. Runs bench `-m ann` (HNSW recall@10 vs EF_RUNTIME) on SIFT-small
-# (real, L2) and on 768-dim synthetic data (uniform random vs clustered).
+# Manual only. Runs bench `-m ann` (HNSW recall@10 vs EF_RUNTIME, plus a filter
+# selectivity sweep) on Cohere 100k (real, COSINE, supplied ground truth),
+# optionally OpenAI 50k, SIFT-small (real, L2) and 768-dim synthetic data.
 
 on:
   # Fork-only: dispatch needs the file on the default branch, so also run on
@@ -13,8 +14,12 @@ on:
       dataset:
         description: 'Dataset to run'
         type: choice
-        options: [siftsmall, synthetic768, both]
-        default: both
+        options: [cohere100k, siftsmall, synthetic768, all]
+        default: cohere100k
+      openai50k:
+        description: 'Also run OpenAI 50k (1536-dim)'
+        type: boolean
+        default: false
       ef_runtimes:
         description: 'EF_RUNTIME sweep (comma-separated)'
         type: string
@@ -27,9 +32,12 @@ jobs:
   ann-recall:
     name: ANN recall
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       PORT: 8000
+      # Push trigger has empty inputs: default to cohere100k, no openai.
+      DATASET: ${{ inputs.dataset || 'cohere100k' }}
+      OPENAI50K: ${{ inputs.openai50k || 'false' }}
       EFS: ${{ inputs.ef_runtimes || '10,20,40,80,160,320' }}
       OUT: ${{ github.workspace }}/results
       # Opt-in settle gate: wait until the graph stops changing before timing.
@@ -50,6 +58,10 @@ jobs:
         with:
           go-version-file: bench/go.mod
 
+      - name: Set up uv
+        if: env.DATASET == 'cohere100k' || env.DATASET == 'all' || env.OPENAI50K == 'true'
+        uses: astral-sh/setup-uv@v6
+
       - name: Build server and bench
         run: |
           cargo build --release --locked --bin fyro_db
@@ -68,16 +80,132 @@ jobs:
           done
           cat "$OUT/server.log"; exit 1
 
+      - name: Write parquet to TEXMEX converter
+        if: env.DATASET == 'cohere100k' || env.DATASET == 'all' || env.OPENAI50K == 'true'
+        run: |
+          cat > "$RUNNER_TEMP/parquet2texmex.py" <<'PY'
+          # usage: parquet2texmex.py SRC_DIR OUT_DIR PREFIX DIM BASE_ROWS
+          # Reads train/test/neighbors.parquet, writes
+          # PREFIX_base.fvecs, PREFIX_query.fvecs, PREFIX_groundtruth.ivecs.
+          import sys
+          import numpy as np
+          import pyarrow as pa
+          import pyarrow.compute as pc
+          import pyarrow.parquet as pq
+
+          src, out, prefix, dim, base_rows = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+
+          def load(name):
+              t = pq.read_table(f"{src}/{name}.parquet")
+              print(f"== {name}.parquet rows={t.num_rows}")
+              print(t.schema)
+              return t
+
+          def is_list(ty):
+              return pa.types.is_list(ty) or pa.types.is_large_list(ty) or pa.types.is_fixed_size_list(ty)
+
+          def list_col(t, prefer, elem_check):
+              # Named column if it is a list of the right element type, else the first such column.
+              cands = [f.name for f in t.schema if is_list(f.type) and elem_check(f.type.value_type)]
+              if not cands:
+                  sys.exit(f"no suitable list column in {t.schema}")
+              name = prefer if prefer in cands else cands[0]
+              print(f"   using column {name!r}")
+              return name
+
+          def to_matrix(t, name, dtype):
+              arr = t.column(name).combine_chunks()
+              lens = pc.list_value_length(arr)
+              lo, hi = pc.min_max(lens).as_py().values()
+              assert lo == hi, f"ragged lists in {name}: {lo}..{hi}"
+              return np.asarray(arr.flatten().to_numpy(zero_copy_only=False), dtype=dtype).reshape(len(arr), lo)
+
+          def write_vecs(path, m):
+              # TEXMEX: per row, little-endian int32 dim then dim values.
+              n, d = m.shape
+              buf = np.empty((n, d + 1), dtype=m.dtype)
+              buf.view(np.int32)[:, 0] = d
+              buf[:, 1:] = m
+              buf.astype("<" + buf.dtype.str[1:]).tofile(path)
+              print(f"   wrote {path} rows={n} dim={d}")
+
+          def sorted_by_id(t):
+              assert "id" in t.column_names, f"no id column in {t.column_names}"
+              return t.sort_by("id")
+
+          train = sorted_by_id(load("train"))
+          test = sorted_by_id(load("test"))
+          nbr = sorted_by_id(load("neighbors"))
+
+          is_float = lambda ty: pa.types.is_floating(ty)
+          is_int = lambda ty: pa.types.is_integer(ty)
+          emb = "emb"
+          x = to_matrix(train, list_col(train, emb, is_float), np.float32)
+          q = to_matrix(test, list_col(test, emb, is_float), np.float32)
+          g = to_matrix(nbr, list_col(nbr, "neighbors_id", is_int), np.int64)
+
+          tid = train.column("id").to_numpy()
+          qid = test.column("id").to_numpy()
+          nid = nbr.column("id").to_numpy()
+          assert x.shape == (base_rows, dim), f"base {x.shape}, want ({base_rows}, {dim})"
+          assert q.shape[1] == dim, f"query dim {q.shape[1]}"
+          assert (qid == nid).all(), "test ids do not match neighbors ids"
+          assert g.shape[0] == q.shape[0] and g.shape[1] >= 10, f"neighbors {g.shape}"
+          # ground-truth ids must be row indexes into the base file (bench uses the row index as doc id)
+          if not (tid == np.arange(len(tid))).all():
+              print("   train ids are not 0..n-1; remapping neighbours to row indexes")
+              r = np.searchsorted(tid, g)
+              assert (tid[r] == g).all(), "neighbor id not found in train"
+              g = r
+          assert g.min() >= 0 and g.max() < len(x)
+          print(f"   queries={q.shape[0]} neighbours/query={g.shape[1]}")
+
+          write_vecs(f"{out}/{prefix}_base.fvecs", x)
+          del x
+          write_vecs(f"{out}/{prefix}_query.fvecs", q)
+          write_vecs(f"{out}/{prefix}_groundtruth.ivecs", g.astype(np.int32))
+          PY
+
       - name: Fetch SIFT-small
-        if: inputs.dataset != 'synthetic768'
+        if: env.DATASET == 'siftsmall' || env.DATASET == 'all'
         run: |
           curl -fL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 --max-time 600 \
             -o "$RUNNER_TEMP/siftsmall.tar.gz" ftp://ftp.irisa.fr/local/texmex/corpus/siftsmall.tar.gz
           tar -xzf "$RUNNER_TEMP/siftsmall.tar.gz" -C "$RUNNER_TEMP"
           ls -l "$RUNNER_TEMP/siftsmall"
 
+      - name: Fetch Cohere 100k
+        if: env.DATASET == 'cohere100k' || env.DATASET == 'all'
+        run: |
+          mkdir -p "$RUNNER_TEMP/cohere100k_raw" "$RUNNER_TEMP/cohere100k"
+          for f in train test neighbors; do
+            curl -fL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 --max-time 1800 \
+              -o "$RUNNER_TEMP/cohere100k_raw/$f.parquet" \
+              "https://assets.zilliz.com/benchmark/cohere_small_100k/$f.parquet"
+          done
+          ls -l "$RUNNER_TEMP/cohere100k_raw"
+          uv run --with pyarrow --with numpy python "$RUNNER_TEMP/parquet2texmex.py" \
+            "$RUNNER_TEMP/cohere100k_raw" "$RUNNER_TEMP/cohere100k" cohere 768 100000
+          rm -rf "$RUNNER_TEMP/cohere100k_raw"
+          ls -l "$RUNNER_TEMP/cohere100k"
+
+      - name: Fetch OpenAI 50k
+        if: env.OPENAI50K == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/openai50k_raw" "$RUNNER_TEMP/openai50k"
+          for f in train test neighbors; do
+            curl -fL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 --max-time 1800 \
+              -o "$RUNNER_TEMP/openai50k_raw/$f.parquet" \
+              "https://assets.zilliz.com/benchmark/openai_small_50k/$f.parquet"
+          done
+          ls -l "$RUNNER_TEMP/openai50k_raw"
+          uv run --with pyarrow --with numpy python "$RUNNER_TEMP/parquet2texmex.py" \
+            "$RUNNER_TEMP/openai50k_raw" "$RUNNER_TEMP/openai50k" openai 1536 50000
+          rm -rf "$RUNNER_TEMP/openai50k_raw"
+          ls -l "$RUNNER_TEMP/openai50k"
+
       - name: Generate uniform-random 768-dim data
-        if: inputs.dataset != 'siftsmall'
+        if: env.DATASET == 'synthetic768' || env.DATASET == 'all'
         run: |
           # Same distribution as bench/vector.go: uniform in [-1, 1), 50k docs.
           mkdir -p "$RUNNER_TEMP/uniform768"
@@ -99,19 +227,22 @@ jobs:
         run: |
           B="$RUNNER_TEMP/fyrobench"
           PID=$(cat "$RUNNER_TEMP/server.pid")
-          # Trim sweeps we do not need: no concurrency/filter phases.
+          # Default: no concurrency/filter phases. Pass $FILT after to re-enable
+          # the filter sweep (later Go flags win).
           run() { name=$1; shift
             "$B" -p "$PORT" -pid "$PID" -m ann -ann-conc= -ann-filters= "$@" 2>&1 | tee "$OUT/$name.txt"; }
+          want() { [ "$DATASET" = "$1" ] || [ "$DATASET" = all ]; }
           HNSW="-ann-algo HNSW -ann-m 16 -ann-efc 200 -ann-k 10 -ann-efs $EFS"
           FLAT="-ann-algo FLAT -ann-k 10 -ann-efs 10"
+          FILT="-ann-filters 1,10,50"
 
-          if [ "${{ inputs.dataset }}" != synthetic768 ]; then
+          if want siftsmall; then
             S="-ann-dir $RUNNER_TEMP/siftsmall -ann-metric L2 -ann-q 100"
             run sift_flat $S $FLAT
             run sift_hnsw $S $HNSW
           fi
 
-          if [ "${{ inputs.dataset }}" != siftsmall ]; then
+          if want synthetic768; then
             U="-ann-dir $RUNNER_TEMP/uniform768 -ann-metric COSINE -ann-q 200"
             C="-ann-synth-n 50000 -ann-synth-dim 768 -ann-metric COSINE -ann-q 200"
             run uniform768_flat $U $FLAT
@@ -122,6 +253,24 @@ jobs:
             run clustered768_hnsw $C $HNSW
           fi
 
+          if want cohere100k; then
+            # -ann-n 0: use the supplied ground truth (*groundtruth.ivecs).
+            K="-ann-dir $RUNNER_TEMP/cohere100k -ann-n 0 -ann-metric COSINE -ann-q 1000"
+            # FLAT should score ~1.0: cross-checks the supplied ground truth.
+            run cohere_flat $K $FLAT
+            # Server default quantization at >=256 dims is INT8.
+            run cohere_hnsw $K $HNSW $FILT
+            run cohere_hnsw_noquant $K $HNSW -ann-quant NONE $FILT
+            run cohere_hnsw_rabitq $K $HNSW -ann-quant RABITQ $FILT
+          fi
+
+          if [ "$OPENAI50K" = true ]; then
+            O="-ann-dir $RUNNER_TEMP/openai50k -ann-n 0 -ann-metric COSINE -ann-q 1000"
+            run openai_flat $O $FLAT
+            run openai_hnsw $O $HNSW $FILT
+            run openai_hnsw_noquant $O $HNSW -ann-quant NONE $FILT
+          fi
+
       - name: Summary
         if: always()
         run: |
@@ -130,7 +279,8 @@ jobs:
             for f in "$OUT"/*.txt; do
               echo; echo "**$(basename "$f" .txt)**"; echo '```'
               grep -m1 '^dataset=' "$f"
-              awk '/^── ANN ef=[0-9]+$/ {l=$3} /recall@k/ {print l, "recall@10", $2}' "$f"
+              # Phase headers: "── ANN ef=80" and "── ANN filter=10% ef=80".
+              awk '/^── ANN (ef|filter)=/ {l=$0; sub(/^── ANN /, "", l)} /recall@k/ {print l, "recall@10", $2}' "$f"
               echo '```'
             done
           } >> "$GITHUB_STEP_SUMMARY"
