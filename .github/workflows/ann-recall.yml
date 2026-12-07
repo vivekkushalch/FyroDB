@@ -1,0 +1,143 @@
+name: ANN Recall Check
+
+# Manual only. Runs bench `-m ann` (HNSW recall@10 vs EF_RUNTIME) on SIFT-small
+# (real, L2) and on 768-dim synthetic data (uniform random vs clustered).
+
+on:
+  workflow_dispatch:
+    inputs:
+      dataset:
+        description: 'Dataset to run'
+        type: choice
+        options: [siftsmall, synthetic768, both]
+        default: both
+      ef_runtimes:
+        description: 'EF_RUNTIME sweep (comma-separated)'
+        type: string
+        default: '10,20,40,80,160,320'
+
+permissions:
+  contents: read
+
+jobs:
+  ann-recall:
+    name: ANN recall
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PORT: 8000
+      EFS: ${{ inputs.ef_runtimes }}
+      OUT: ${{ github.workspace }}/results
+      # Opt-in settle gate: wait until the graph stops changing before timing.
+      # Threshold is near zero so low-recall data does not fail the gate.
+      ANN_READY_RECALL: '0.01'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: bench/go.mod
+
+      - name: Build server and bench
+        run: |
+          cargo build --release --locked --bin fyro_db
+          (cd bench && go build -o "$RUNNER_TEMP/fyrobench" .)
+          mkdir -p "$OUT"
+
+      - name: Start server
+        run: |
+          FYRODB_PORT=$PORT FYRODB_RDB_PATH="$RUNNER_TEMP/ann.rdb" \
+            nohup target/release/fyro_db > "$OUT/server.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/server.pid"
+          for _ in $(seq 1 100); do
+            (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && exit 0
+            kill -0 "$(cat "$RUNNER_TEMP/server.pid")" || break
+            sleep 0.3
+          done
+          cat "$OUT/server.log"; exit 1
+
+      - name: Fetch SIFT-small
+        if: inputs.dataset != 'synthetic768'
+        run: |
+          curl -fL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 --max-time 600 \
+            -o "$RUNNER_TEMP/siftsmall.tar.gz" ftp://ftp.irisa.fr/local/texmex/corpus/siftsmall.tar.gz
+          tar -xzf "$RUNNER_TEMP/siftsmall.tar.gz" -C "$RUNNER_TEMP"
+          ls -l "$RUNNER_TEMP/siftsmall"
+
+      - name: Generate uniform-random 768-dim data
+        if: inputs.dataset != 'siftsmall'
+        run: |
+          # Same distribution as bench/vector.go: uniform in [-1, 1), 50k docs.
+          mkdir -p "$RUNNER_TEMP/uniform768"
+          python3 - "$RUNNER_TEMP/uniform768" <<'PY'
+          import array, random, struct, sys
+          d = sys.argv[1]; dim = 768; rnd = random.Random(42)
+          def write(name, n):
+              with open(f"{d}/{name}.fvecs", "wb") as f:
+                  for _ in range(n):
+                      f.write(struct.pack("<i", dim))
+                      f.write(array.array("f", [rnd.random() * 2 - 1 for _ in range(dim)]).tobytes())
+          write("uniform_base", 50000)
+          write("uniform_query", 200)
+          PY
+          ls -l "$RUNNER_TEMP/uniform768"
+
+      - name: Run ANN benchmark
+        shell: bash
+        run: |
+          B="$RUNNER_TEMP/fyrobench"
+          PID=$(cat "$RUNNER_TEMP/server.pid")
+          # Trim sweeps we do not need: no concurrency/filter phases.
+          run() { name=$1; shift
+            "$B" -p "$PORT" -pid "$PID" -m ann -ann-conc= -ann-filters= "$@" 2>&1 | tee "$OUT/$name.txt"; }
+          HNSW="-ann-algo HNSW -ann-m 16 -ann-efc 200 -ann-k 10 -ann-efs $EFS"
+          FLAT="-ann-algo FLAT -ann-k 10 -ann-efs 10"
+
+          if [ "${{ inputs.dataset }}" != synthetic768 ]; then
+            S="-ann-dir $RUNNER_TEMP/siftsmall -ann-metric L2 -ann-q 100"
+            run sift_flat $S $FLAT
+            run sift_hnsw $S $HNSW
+          fi
+
+          if [ "${{ inputs.dataset }}" != siftsmall ]; then
+            U="-ann-dir $RUNNER_TEMP/uniform768 -ann-metric COSINE -ann-q 200"
+            C="-ann-synth-n 50000 -ann-synth-dim 768 -ann-metric COSINE -ann-q 200"
+            run uniform768_flat $U $FLAT
+            run uniform768_hnsw $U $HNSW
+            # Server default quantization at >=256 dims is INT8; rule it out.
+            run uniform768_hnsw_noquant $U $HNSW -ann-quant NONE
+            # Control: same harness/dim/params on clustered data.
+            run clustered768_hnsw $C $HNSW
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### ANN recall@10'
+            for f in "$OUT"/*.txt; do
+              echo; echo "**$(basename "$f" .txt)**"; echo '```'
+              grep -m1 '^dataset=' "$f"
+              awk '/^── ANN ef=[0-9]+$/ {l=$3} /recall@k/ {print l, "recall@10", $2}' "$f"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stop server
+        if: always()
+        run: kill "$(cat "$RUNNER_TEMP/server.pid")" || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ann-recall-results
+          path: results/
