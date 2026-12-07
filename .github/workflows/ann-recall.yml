@@ -4,6 +4,10 @@ name: ANN Recall Check
 # (real, L2) and on 768-dim synthetic data (uniform random vs clustered).
 
 on:
+  # Fork-only: dispatch needs the file on the default branch, so also run on
+  # pushes to this branch (inputs then fall back to defaults).
+  push:
+    branches: [bench/ann-recall-check]
   workflow_dispatch:
     inputs:
       dataset:
@@ -26,7 +30,7 @@ jobs:
     timeout-minutes: 90
     env:
       PORT: 8000
-      EFS: ${{ inputs.ef_runtimes }}
+      EFS: ${{ inputs.ef_runtimes || '10,20,40,80,160,320' }}
       OUT: ${{ github.workspace }}/results
       # Opt-in settle gate: wait until the graph stops changing before timing.
       # Threshold is near zero so low-recall data does not fail the gate.
