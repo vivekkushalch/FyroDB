@@ -14,7 +14,7 @@ on:
       dataset:
         description: 'Dataset to run'
         type: choice
-        options: [cohere100k, siftsmall, synthetic768, all]
+        options: [vecsuite, cohere100k, siftsmall, synthetic768, all]
         default: cohere100k
       openai50k:
         description: 'Also run OpenAI 50k (1536-dim)'
@@ -36,7 +36,7 @@ jobs:
     env:
       PORT: 8000
       # Push trigger has empty inputs: default to cohere100k, no openai.
-      DATASET: ${{ inputs.dataset || 'cohere100k' }}
+      DATASET: ${{ inputs.dataset || 'vecsuite' }}
       OPENAI50K: ${{ inputs.openai50k || 'false' }}
       EFS: ${{ inputs.ef_runtimes || '10,20,40,80,160,320' }}
       OUT: ${{ github.workspace }}/results
@@ -46,6 +46,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # Code under test; this branch only carries the workflow.
+          ref: fix/vector-bench-recall
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -251,6 +254,12 @@ jobs:
             run uniform768_hnsw_noquant $U $HNSW -ann-quant NONE
             # Control: same harness/dim/params on clustered data.
             run clustered768_hnsw $C $HNSW
+          fi
+
+          if want vecsuite; then
+            # bench -m vec: the suite behind the docs recall sentence.
+            "$B" -p "$PORT" -pid "$PID" -m vec 2>&1 | tee "$OUT/vecsuite.txt"
+            VEC_EF=80 "$B" -p "$PORT" -pid "$PID" -m vec 2>&1 | tee "$OUT/vecsuite_ef80.txt"
           fi
 
           if want cohere100k; then
