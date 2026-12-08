@@ -36,7 +36,7 @@ jobs:
     env:
       PORT: 8000
       # Push trigger has empty inputs: default to cohere100k, no openai.
-      DATASET: ${{ inputs.dataset || 'taskcohere' }}
+      DATASET: ${{ inputs.dataset || 'vecsuite' }}
       OPENAI50K: ${{ inputs.openai50k || 'false' }}
       EFS: ${{ inputs.ef_runtimes || '10,20,40,80,160,320' }}
       OUT: ${{ github.workspace }}/results
@@ -48,7 +48,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           # Code under test; this branch only carries the workflow.
-          ref: ${{ (inputs.dataset || 'taskcohere') == 'taskcohere' && 'bench/ann-cohere-dataset' || 'fix/vector-bench-recall' }}
+          ref: ${{ (inputs.dataset || 'vecsuite') == 'taskcohere' && 'bench/ann-cohere-dataset' || 'fix/vector-bench-recall' }}
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
